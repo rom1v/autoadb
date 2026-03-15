@@ -20,6 +20,7 @@ mod byte_buffer;
 use crate::adb_monitor::{AdbMonitor, AdbMonitorCallback};
 use std::env;
 use std::process::Command;
+use std::thread;
 
 struct AutoAdb {
     command: Vec<String>,
@@ -40,9 +41,17 @@ impl AdbMonitorCallback for AutoAdb {
             })
             .collect::<Vec<_>>();
         println!("Detected device {}", serial);
-        let process = Command::new(&cmd[0]).args(cmd.iter().skip(1)).spawn();
-        if let Err(err) = process {
-            eprintln!("Could not execute {:?}: {}", cmd, err);
+        match Command::new(&cmd[0]).args(cmd.iter().skip(1)).spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || {
+                    if let Err(err) = child.wait() {
+                        eprintln!("Could not wait child process: {}", err);
+                    }
+                });
+            }
+            Err(err) => {
+                eprintln!("Could not execute {:?}: {}", cmd, err);
+            }
         }
     }
 }
