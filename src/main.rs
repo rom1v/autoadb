@@ -40,7 +40,12 @@ impl AdbMonitorCallback for AutoAdb {
             })
             .collect::<Vec<_>>();
         println!("Detected device {}", serial);
-        let process = Command::new(&cmd[0]).args(cmd.iter().skip(1)).spawn();
+        let mut command = Command::new(&cmd[0]);
+        command.args(cmd.iter().skip(1));
+        if cfg!(windows) {
+            command.current_dir("C:\\");
+        }
+        let process = command.spawn();
         if let Err(err) = process {
             eprintln!("Could not execute {:?}: {}", cmd, err);
         }
