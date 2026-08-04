@@ -17,6 +17,7 @@
  */
 
 use crate::byte_buffer::ByteBuffer;
+use indexmap::IndexMap;
 use log::*;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -24,25 +25,41 @@ use std::process;
 use std::str;
 use std::thread;
 use std::time::Duration;
+use clap::ValueEnum;
 
 const TAG: &str = "AdbMonitor";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DeviceState{
+    Unknown,
+    Offline,
+    Recovery,
+    Sideload,
+    Bootloader,
+    Unauthorized,
+    Authorizing,
+    Connecting,
+    Device,
+}
+
 pub trait AdbMonitorCallback {
-    fn on_new_device_connected(&self, serial: &str);
+    fn on_device_state_changed(&self, serial: &str, state: DeviceState);
 }
 
 impl<F> AdbMonitorCallback for F
 where
-    F: Fn(&str),
+    F: Fn(&str, DeviceState),
 {
-    fn on_new_device_connected(&self, serial: &str) {
-        self(serial);
+    fn on_device_state_changed(&self, serial: &str, state: DeviceState) {
+        self(serial, state);
     }
 }
+
 pub struct AdbMonitor {
     callback: Box<dyn AdbMonitorCallback>,
     buf: ByteBuffer,
-    connected_devices: Vec<String>,
+    devices: IndexMap<String, DeviceState>,
+    skip_first_packet_callback: bool,
 }
 
 impl AdbMonitor {
@@ -51,11 +68,12 @@ impl AdbMonitor {
     const RETRY_DELAY_ADB_DAEMON_OK: u64 = 1000;
     const RETRY_DELAY_ADB_DAEMON_KO: u64 = 5000;
 
-    pub fn new(callback: Box<dyn AdbMonitorCallback>) -> Self {
+    pub fn new(callback: Box<dyn AdbMonitorCallback>, skip_first_packet_callback: bool) -> Self {
         Self {
             callback,
             buf: ByteBuffer::new(Self::BUFFER_SIZE),
-            connected_devices: Vec::new(),
+            devices: IndexMap::new(),
+            skip_first_packet_callback,
         }
     }
 
@@ -69,6 +87,8 @@ impl AdbMonitor {
     }
 
     fn track_devices(&mut self) -> io::Result<()> {
+        self.buf.reset();
+        
         let adbd_addr = SocketAddr::from(([127, 0, 0, 1], 5037));
         let mut stream = TcpStream::connect(adbd_addr)?;
         self.track_devices_on_stream(&mut stream)
@@ -77,9 +97,11 @@ impl AdbMonitor {
     fn track_devices_on_stream(&mut self, stream: &mut TcpStream) -> io::Result<()> {
         stream.write_all(Self::TRACK_DEVICES_REQUEST)?;
         if self.consume_okay(stream)? {
+            let mut is_first = true;
             loop {
                 let packet = self.next_packet(stream)?;
-                self.handle_packet(packet.as_str());
+                self.handle_packet(packet.as_str(), self.skip_first_packet_callback && is_first);
+                is_first = false;
             }
         }
         Ok(())
@@ -156,31 +178,42 @@ impl AdbMonitor {
         }
     }
 
-    fn handle_packet(&mut self, packet: &str) {
-        let current_connected_devices = self.parse_connected_devices(packet);
-        for serial in &current_connected_devices {
-            if !self.connected_devices.contains(serial) {
-                self.callback.on_new_device_connected(serial.as_str());
+    fn handle_packet(&mut self, packet: &str, suppress_callback: bool) {
+        let new_devices = self.parse_devices(packet);
+        
+        if !suppress_callback {
+            for (serial, state) in &new_devices {
+                let existing_state = self.devices.get(serial);
+                if existing_state != Some(state) && !(existing_state.is_none() && *state == DeviceState::Offline) {
+                    self.callback.on_device_state_changed(serial.as_str(), *state);
+                }
             }
         }
-        self.connected_devices = current_connected_devices;
+            
+        self.devices = new_devices;
     }
 
-    fn parse_connected_devices(&self, packet: &str) -> Vec<String> {
-        packet
-            .lines()
-            .filter_map(|line| {
-                let mut split = line.split_whitespace();
-                if let Some(serial) = split.next() {
-                    if let Some(state) = split.next() {
-                        if state == "device" {
-                            return Some(serial.to_string());
-                        }
-                    }
-                }
-                None
-            })
-            .collect()
+    fn parse_devices(&self, packet: &str) -> IndexMap<String, DeviceState> {
+        packet.lines().filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            
+            let serial = parts.next()?;
+            let state_str = parts.next()?;
+            
+            let state = match state_str {
+                "offline"      => DeviceState::Offline,
+                "recovery"     => DeviceState::Recovery,
+                "sideload"     => DeviceState::Sideload,
+                "bootloader"   => DeviceState::Bootloader,
+                "unauthorized" => DeviceState::Unauthorized,
+                "authorizing"  => DeviceState::Authorizing,
+                "connecting"   => DeviceState::Connecting,
+                "device"       => DeviceState::Device,
+                _              => DeviceState::Unknown,
+            };
+
+            Some((serial.to_string(), state))
+        }).collect()
     }
 
     fn parse_length(data: &[u8]) -> io::Result<u32> {
@@ -307,10 +340,10 @@ mod tests {
         let serial = Rc::new(RefCell::new(None));
         let serial_clone = serial.clone();
 
-        let mut monitor = AdbMonitor::new(Box::new(move |serial: &str| {
+        let mut monitor = AdbMonitor::new(Box::new(move |serial: &str, _| {
             serial_clone.replace(Some(serial.to_string()));
-        }));
-        monitor.handle_packet("0123456789ABCDEF\tdevice\n");
+        }), false);
+        monitor.handle_packet("0123456789ABCDEF\tdevice\n", false);
 
         assert_eq!("0123456789ABCDEF", serial.borrow().as_ref().unwrap());
     }
@@ -320,10 +353,10 @@ mod tests {
         let serial = Rc::new(RefCell::new(None));
         let serial_clone = serial.clone();
 
-        let mut monitor = AdbMonitor::new(Box::new(move |serial: &str| {
+        let mut monitor = AdbMonitor::new(Box::new(move |serial: &str, _| {
             serial_clone.replace(Some(serial.to_string()));
-        }));
-        monitor.handle_packet("0123456789ABCDEF\toffline\n");
+        }), false);
+        monitor.handle_packet("0123456789ABCDEF\toffline\n", false);
 
         assert!(serial.borrow().is_none());
     }
@@ -333,10 +366,10 @@ mod tests {
         let serials = Rc::new(RefCell::new(Vec::new()));
         let serials_clone = serials.clone();
 
-        let mut monitor = AdbMonitor::new(Box::new(move |serial: &str| {
+        let mut monitor = AdbMonitor::new(Box::new(move |serial: &str, _| {
             serials_clone.borrow_mut().push(serial.to_string());
-        }));
-        monitor.handle_packet("0123456789ABCDEF\tdevice\nFEDCBA9876543210\tdevice\n");
+        }), false);
+        monitor.handle_packet("0123456789ABCDEF\tdevice\nFEDCBA9876543210\tdevice\n", false);
 
         let vec = serials.borrow();
         assert_eq!(2, vec.len());
@@ -349,12 +382,12 @@ mod tests {
         let serials = Rc::new(RefCell::new(Vec::new()));
         let serials_clone = serials.clone();
 
-        let mut monitor = AdbMonitor::new(Box::new(move |serial: &str| {
+        let mut monitor = AdbMonitor::new(Box::new(move |serial: &str, _| {
             serials_clone.borrow_mut().push(serial.to_string());
-        }));
-        monitor.handle_packet("0123456789ABCDEF\tdevice\nFEDCBA9876543210\tdevice\n");
-        monitor.handle_packet("0123456789ABCDEF\tdevice\n");
-        monitor.handle_packet("0123456789ABCDEF\tdevice\nFEDCBA9876543210\tdevice\n");
+        }), false);
+        monitor.handle_packet("0123456789ABCDEF\tdevice\nFEDCBA9876543210\tdevice\n", false);
+        monitor.handle_packet("0123456789ABCDEF\tdevice\n", false);
+        monitor.handle_packet("0123456789ABCDEF\tdevice\nFEDCBA9876543210\tdevice\n", false);
 
         let vec = serials.borrow();
         assert_eq!(3, vec.len());
