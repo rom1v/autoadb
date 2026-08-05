@@ -77,6 +77,10 @@ impl ByteBuffer {
             }
         }
     }
+
+    pub fn reset(&mut self){
+        self.head = 0;
+    }
 }
 
 #[cfg(test)]
